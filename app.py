@@ -145,6 +145,7 @@ async def chat(req: Request):
                 },
                 json={
                     "model": req.model,
+                    "max_tokens": 1500,
                     "messages": [
                         {"role": "user", "content": content}
                     ]
