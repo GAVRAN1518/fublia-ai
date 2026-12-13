@@ -1,0 +1,12 @@
+{
+  "name": "FUBLIA AI",
+  "short_name": "FUBLIA",
+  "description": "Твой искусственный интеллект",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#10121a",
+  "theme_color": "#7138e8",
+  "lang": "ru"
+}
