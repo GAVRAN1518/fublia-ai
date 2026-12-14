@@ -1,14 +1,10 @@
 import os
-import json
 import sqlite3
 import asyncio
-import secrets
-from pathlib import Path
 from typing import Optional
 
 import httpx
-from fastapi import FastAPI, HTTPException, Header, Depends, UploadFile, File
-from fastapi.responses import HTMLResponse, FileResponse, Response
+from fastapi import FastAPI, HTTPException, Header, Depends
 from pydantic import BaseModel, Field
 
 APP_TITLE = "FUBLIA AI"
@@ -16,47 +12,36 @@ DB_PATH = os.getenv("FUBLIA_DB_PATH", "fublia.db")
 API_KEY = os.getenv("OPENROUTER_API_KEY", "")
 ADMIN_TOKEN = os.getenv("FUBLIA_ADMIN_TOKEN", "")
 API_URL = "https://openrouter.ai/api/v1/chat/completions"
-
-MAX_MODELS = 8
-MAX_FILE_SIZE = 15 * 1024 * 1024
-TIMEOUT = 120
+MAX_MODELS = 10
 
 app = FastAPI(title=APP_TITLE)
 
 
-# =====================================
-# DATABASE
-# =====================================
-
-def connect_db():
+def db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
 
 
 def init_db():
-    with connect_db() as conn:
-
+    with db() as conn:
         conn.execute("""
         CREATE TABLE IF NOT EXISTS models (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             name TEXT NOT NULL,
-            model_id TEXT NOT NULL,
-            enabled INTEGER DEFAULT 1,
-            use_text INTEGER DEFAULT 1,
-            use_vision INTEGER DEFAULT 0,
-            use_documents INTEGER DEFAULT 1,
-            use_coding INTEGER DEFAULT 1
+            model_id TEXT NOT NULL UNIQUE,
+            enabled INTEGER NOT NULL DEFAULT 0,
+            use_text INTEGER NOT NULL DEFAULT 1,
+            use_vision INTEGER NOT NULL DEFAULT 0,
+            use_coding INTEGER NOT NULL DEFAULT 1
         )
         """)
-
         conn.execute("""
         CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY,
-            value TEXT
+            value TEXT NOT NULL
         )
         """)
-
         conn.execute("""
         CREATE TABLE IF NOT EXISTS history (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -65,30 +50,24 @@ def init_db():
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP
         )
         """)
-
         conn.execute("""
-        INSERT OR IGNORE INTO settings
-        VALUES ('coordinator', 'openai/gpt-4.1')
+        INSERT OR IGNORE INTO settings(key,value)
+        VALUES('coordinator','')
         """)
-
-        # Начальные модели добавляются только при первой установке.
         count = conn.execute(
             "SELECT COUNT(*) FROM models"
         ).fetchone()[0]
-
         if count == 0:
-            starter = [
-                ("GPT", "openai/gpt-4.1", 1, 0, 1, 1),
-                ("Claude", "anthropic/claude-sonnet-4", 1, 0, 1, 1),
-                ("Gemini", "google/gemini-2.5-pro", 1, 1, 1, 1),
-                ("DeepSeek", "deepseek/deepseek-chat", 1, 0, 1, 1),
-            ]
-
             conn.executemany("""
             INSERT INTO models
-            (name,model_id,use_text,use_vision,use_documents,use_coding)
-            VALUES (?,?,?,?,?,?)
-            """, starter)
+            (name,model_id,enabled,use_text,use_vision,use_coding)
+            VALUES(?,?,?,?,?,?)
+            """, [
+                ("DeepSeek", "deepseek/deepseek-chat", 0, 1, 0, 1),
+                ("Qwen", "qwen/qwen-2.5-72b-instruct", 0, 1, 0, 1),
+                ("Llama", "meta-llama/llama-3.3-70b-instruct", 0, 1, 0, 1),
+                ("Gemini", "google/gemini-2.5-flash", 0, 1, 1, 1)
+            ])
 
 
 @app.on_event("startup")
@@ -96,62 +75,39 @@ async def startup():
     init_db()
 
 
-def get_models():
-    with connect_db() as conn:
-        return [
-            dict(row)
-            for row in conn.execute(
-                "SELECT * FROM models ORDER BY id"
-            ).fetchall()
-        ]
-
-
-def get_setting(key, default=""):
-    with connect_db() as conn:
-        row = conn.execute(
-            "SELECT value FROM settings WHERE key=?",
-            (key,)
-        ).fetchone()
-
-        return row["value"] if row else default
-
-
-# =====================================
-# ADMIN SECURITY
-# =====================================
-
-def admin_auth(
-    x_admin_token: Optional[str] = Header(default=None)
-):
+def admin_auth(x_admin_token: Optional[str] = Header(default=None)):
     if not ADMIN_TOKEN:
-        raise HTTPException(
-            503,
-            "Настрой FUBLIA_ADMIN_TOKEN в Render."
-        )
-
-    if not x_admin_token or not secrets.compare_digest(
-        x_admin_token, ADMIN_TOKEN
-    ):
-        raise HTTPException(401, "Неверный пароль администратора.")
-
+        raise HTTPException(503, "Не настроен FUBLIA_ADMIN_TOKEN")
+    if x_admin_token != ADMIN_TOKEN:
+        raise HTTPException(401, "Неверный пароль администратора")
     return True
 
 
-# =====================================
-# REQUEST MODELS
-# =====================================
+def get_models():
+    with db() as conn:
+        return [dict(x) for x in conn.execute(
+            "SELECT * FROM models ORDER BY id"
+        ).fetchall()]
+
+
+def setting(key, default=""):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key=?", (key,)
+        ).fetchone()
+        return row["value"] if row else default
+
 
 class ChatRequest(BaseModel):
-    message: str = ""
+    message: str = Field(min_length=1, max_length=20000)
 
 
 class ModelCreate(BaseModel):
-    name: str = Field(min_length=1, max_length=80)
-    model_id: str = Field(min_length=1, max_length=200)
-    enabled: bool = True
+    name: str
+    model_id: str
+    enabled: bool = False
     use_text: bool = True
     use_vision: bool = False
-    use_documents: bool = True
     use_coding: bool = True
 
 
@@ -161,197 +117,205 @@ class ModelUpdate(BaseModel):
     enabled: Optional[bool] = None
     use_text: Optional[bool] = None
     use_vision: Optional[bool] = None
-    use_documents: Optional[bool] = None
     use_coding: Optional[bool] = None
 
 
-# =====================================
-# TASK ROUTER
-# =====================================
+class CoordinatorUpdate(BaseModel):
+    model_id: str
 
-def detect_task(message, has_files=False):
 
-    if has_files:
-        return "use_documents"
-
-    text = message.lower()
-
-    coding_words = [
-        "код", "программирование", "python",
-        "javascript", "html", "css"
-    ]
-
-    if any(x in text for x in coding_words):
-        return "use_coding"
-
-    return "use_text"
+def detect_task(message):
+    words = ("код", "программ", "python", "javascript", "html")
+    return "use_coding" if any(w in message.lower() for w in words) else "use_text"
 
 
 def select_models(task):
+    return [m for m in get_models() if m["enabled"] and m[task]][:MAX_MODELS]
 
-    return [
-        m for m in get_models()
-        if m["enabled"] and m[task]
-    ][:MAX_MODELS]
-
-
-# =====================================
-# AI ENGINE
-# =====================================
 
 async def ask_model(client, model_id, prompt, system=None):
-
     if not API_KEY:
-        raise RuntimeError("Нет OPENROUTER_API_KEY.")
+        raise RuntimeError("На сервере не настроен OPENROUTER_API_KEY")
 
     response = await client.post(
-
         API_URL,
-
         headers={
             "Authorization": f"Bearer {API_KEY}",
             "Content-Type": "application/json",
             "X-Title": APP_TITLE
         },
-
         json={
             "model": model_id,
             "messages": [
-                {
-                    "role": "system",
-                    "content": system or (
-                        "Ты независимый эксперт FUBLIA AI. "
-                        "Анализируй информацию внимательно. "
-                        "Не придумывай факты. Отвечай по-русски."
-                    )
-                },
-                {
-                    "role": "user",
-                    "content": prompt
-                }
+                {"role": "system", "content": system or
+                 "Ты помощник FUBLIA AI. Отвечай точно и по-русски."},
+                {"role": "user", "content": prompt}
             ],
             "temperature": 0.3,
             "max_tokens": 2500
         }
-
     )
-
     if response.status_code != 200:
         raise RuntimeError(
-            f"{model_id}: {response.text[:400]}"
+            f"{model_id}: HTTP {response.status_code}: {response.text[:300]}"
         )
-
-    data = response.json()
-
-    return data["choices"][0]["message"]["content"]
+    return response.json()["choices"][0]["message"]["content"]
 
 
-# =====================================
-# COORDINATOR
-# =====================================
-
-async def create_final_answer(client, question, opinions):
-
-    coordinator = get_setting(
-        "coordinator",
-        "openai/gpt-4.1"
-    )
-
-    opinions_text = "\n\n".join(
-        f"МОДЕЛЬ: {name}\nОТВЕТ:\n{answer}"
-        for name, answer in opinions.items()
-    )
-
-    prompt = f"""
-Ты — главный координатор FUBLIA AI.
-
-Пользователь хочет получить только ОДИН ответ.
-
-Твоя задача:
-
-1. Изучи все заключения.
-2. Найди совпадения.
-3. Найди противоречия.
-4. Проверь аргументы.
-5. Не выбирай мнение большинства автоматически.
-6. Не придумывай факты.
-7. Если информации недостаточно, скажи об этом.
-
-Сформируй один максимально обоснованный
-и понятный ответ на русском языке.
-
-ВОПРОС:
-{question}
-
-ЗАКЛЮЧЕНИЯ НЕЙРОСЕТЕЙ:
-{opinions_text}
-"""
-
-    return await ask_model(
-        client,
-        coordinator,
-        prompt,
-        "Ты аналитический координатор FUBLIA AI."
-    )
-
-
-# =====================================
-# CONSENSUS SYSTEM
-# =====================================
-
-async def run_ai(question, task, file_context=""):
-
+async def run_ai(question, task):
     selected = select_models(task)
-
     if not selected:
-        raise HTTPException(
-            400,
-            "Нет активных нейросетей для этой задачи."
-        )
+        raise HTTPException(400, "Нет включённых моделей для этой задачи")
 
-    prompt = question
-
-    if file_context:
-        prompt += "\n\nСОДЕРЖИМОЕ ФАЙЛОВ:\n" + file_context
-
-    async with httpx.AsyncClient(
-        timeout=httpx.Timeout(TIMEOUT)
-    ) as client:
-
-        tasks = [
-            ask_model(client, model["model_id"], prompt)
-            for model in selected
-        ]
-
+    async with httpx.AsyncClient(timeout=120) as client:
         results = await asyncio.gather(
-            *tasks,
+            *[ask_model(client, m["model_id"], question) for m in selected],
             return_exceptions=True
         )
 
         opinions = {}
         errors = []
-
         for model, result in zip(selected, results):
-
             if isinstance(result, Exception):
-                errors.append(str(result))
+                errors.append(f"{model['name']}: {result}")
             else:
                 opinions[model["name"]] = result
 
         if not opinions:
-            raise HTTPException(
-                502,
-                "Все нейросети завершили запрос с ошибкой."
+            raise HTTPException(502, "Все модели недоступны: " + "; ".join(errors))
+
+        coordinator = setting("coordinator")
+        available = [m["model_id"] for m in selected]
+        if coordinator not in available:
+            coordinator = next(
+                (m["model_id"] for m in selected), ""
             )
 
-        final = await create_final_answer(
-            client,
-            prompt,
-            opinions
+        if len(opinions) == 1:
+            answer = next(iter(opinions.values()))
+        else:
+            combined = "\n\n".join(
+                f"{name}:\n{text}" for name, text in opinions.items()
+            )
+            prompt = (
+                "Ты координатор FUBLIA AI. Сравни ответы, "
+                "найди противоречия и сформируй один точный ответ.\n\n"
+                f"Вопрос: {question}\n\nОтветы:\n{combined}"
+            )
+            try:
+                answer = await ask_model(
+                    client, coordinator, prompt,
+                    "Ты главный координатор FUBLIA AI."
+                )
+            except Exception:
+                answer = combined
+
+    with db() as conn:
+        conn.execute(
+            "INSERT INTO history(question,answer) VALUES(?,?)",
+            (question, answer)
         )
 
-    with connect_db() as conn:
+    return {
+        "answer": answer,
+        "models_used": len(opinions),
+        "models_total": len(selected),
+        "models": list(opinions.keys()),
+        "errors": errors
+    }
+
+
+@app.get("/")
+async def home():
+    return {"app": APP_TITLE, "status": "online"}
+
+
+@app.get("/api/models")
+async def list_models():
+    return {
+        "models": get_models(),
+        "coordinator": setting("coordinator")
+    }
+
+
+@app.post("/api/models", dependencies=[Depends(admin_auth)])
+async def add_model(req: ModelCreate):
+    if len(get_models()) >= MAX_MODELS:
+        raise HTTPException(400, f"Максимум {MAX_MODELS} моделей")
+    try:
+        with db() as conn:
+            cur = conn.execute("""
+            INSERT INTO models
+            (name,model_id,enabled,use_text,use_vision,use_coding)
+            VALUES(?,?,?,?,?,?)
+            """, (
+                req.name, req.model_id, int(req.enabled),
+                int(req.use_text), int(req.use_vision), int(req.use_coding)
+            ))
+        return {"ok": True, "id": cur.lastrowid}
+    except sqlite3.IntegrityError:
+        raise HTTPException(409, "Такая модель уже добавлена")
+
+
+@app.patch("/api/models/{model_id}", dependencies=[Depends(admin_auth)])
+async def update_model(model_id: int, req: ModelUpdate):
+    values = req.model_dump(exclude_unset=True)
+    if not values:
+        raise HTTPException(400, "Нет изменений")
+    for key in ("enabled", "use_text", "use_vision", "use_coding"):
+        if key in values:
+            values[key] = int(values[key])
+    with db() as conn:
+        if not conn.execute(
+            "SELECT id FROM models WHERE id=?", (model_id,)
+        ).fetchone():
+            raise HTTPException(404, "Модель не найдена")
+        assignments = ", ".join(f"{key}=?" for key in values)
+        conn.execute(
+            f"UPDATE models SET {assignments} WHERE id=?",
+            (*values.values(), model_id)
+        )
+    return {"ok": True}
+
+
+@app.delete("/api/models/{model_id}", dependencies=[Depends(admin_auth)])
+async def delete_model(model_id: int):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT model_id FROM models WHERE id=?", (model_id,)
+        ).fetchone()
+        if not row:
+            raise HTTPException(404, "Модель не найдена")
+        if setting("coordinator") == row["model_id"]:
+            conn.execute(
+                "UPDATE settings SET value='' WHERE key='coordinator'"
+            )
+        conn.execute("DELETE FROM models WHERE id=?", (model_id,))
+    return {"ok": True}
+
+
+@app.put("/api/settings/coordinator", dependencies=[Depends(admin_auth)])
+async def set_coordinator(req: CoordinatorUpdate):
+    if not any(m["model_id"] == req.model_id for m in get_models()):
+        raise HTTPException(404, "Модель не найдена в каталоге")
+    with db() as conn:
         conn.execute("""
-        INSERT INTO history(question,answer)
-        VALUES (?,?)
-        """, (
+        INSERT INTO settings(key,value) VALUES('coordinator',?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        """, (req.model_id,))
+    return {"ok": True}
+
+
+@app.post("/api/chat")
+async def chat(req: ChatRequest):
+    return await run_ai(req.message.strip(), detect_task(req.message))
+
+
+@app.get("/api/history")
+async def history():
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT id,question,answer,created_at FROM history "
+            "ORDER BY id DESC LIMIT 100"
+        ).fetchall()
+    return {"history": [dict(x) for x in rows]}
